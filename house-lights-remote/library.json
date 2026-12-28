@@ -1,0 +1,5 @@
+{
+  "name": "house_lights_remote",
+  "build": { "libArchive": false },
+  "dependencies": {}
+}

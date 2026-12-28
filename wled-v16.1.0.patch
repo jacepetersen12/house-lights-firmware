@@ -1,0 +1,75 @@
+diff --git a/wled00/network.cpp b/wled00/network.cpp
+index 8cb4cf3..b87a0b5 100644
+--- a/wled00/network.cpp
++++ b/wled00/network.cpp
+@@ -577,6 +577,12 @@ template <typename T>  // ESP8266: IPAddress wraps an ip_addr_t
+ static auto toLwipAddr(const T& ip, long) -> decltype(static_cast<ip_addr_t>(ip)) {
+   return static_cast<ip_addr_t>(ip);
+ }
++template <typename T>  // arduino-esp32 2.0.x from Espressif: IPv4 only, converts to a number
++static auto toLwipAddr(const T& ip, ...) -> decltype(static_cast<uint32_t>(ip), ip_addr_t()) {
++  ip_addr_t addr = {};
++  ip_addr_set_ip4_u32_val(addr, static_cast<uint32_t>(ip));
++  return addr;
++}
+ 
+ // IPAddress -> ip_addr_t, unwrapping IPv4-mapped IPv6 (::ffff:a.b.c.d) from dual-stack sockets
+ static ip_addr_t toLwipAddr(const IPAddress& ip) {
+diff --git a/wled00/ws.cpp b/wled00/ws.cpp
+index 95f261e..1c8bba5 100644
+--- a/wled00/ws.cpp
++++ b/wled00/ws.cpp
+@@ -15,6 +15,7 @@ constexpr uint8_t BINARY_PROTOCOL_ARTNET  = P_ARTNET; // = 1, untested!
+ constexpr uint8_t BINARY_PROTOCOL_DDP     = P_DDP; // = 2
+ 
+ static uint16_t wsLiveClientId = 0;
++static bool wsLiveTimed = false; // House Lights: {"lv":2} asks for all lights, and when they were shown
+ static unsigned long wsLastLiveTime = 0;
+ //static uint8_t* wsFrameBuffer = nullptr;
+ 
+@@ -61,6 +62,7 @@ void wsEvent(AsyncWebSocket * server, AsyncWebSocketClient * client, AwsEventTyp
+           verboseResponse = true;
+         } else if (root.containsKey("lv")) {
+           wsLiveClientId = root["lv"] ? client->id() : 0;
++          wsLiveTimed = root["lv"] == 2;
+         } else {
+           verboseResponse = deserializeState(root);
+         }
+@@ -188,11 +190,12 @@ static bool sendLiveLedsWs(uint32_t wsClient)
+   AsyncWebSocketClient * wsc = ws.client(wsClient);
+   if (!wsc || wsc->queueLength() > 0) return false; //only send if queue free
+ 
++  const bool timed = wsLiveTimed; // the web server may change it meanwhile
+   size_t used = strip.getLengthTotal();
+ #ifdef ESP8266
+   const size_t MAX_LIVE_LEDS_WS = 256U;
+ #else
+-  const size_t MAX_LIVE_LEDS_WS = 1024U;
++  const size_t MAX_LIVE_LEDS_WS = timed && getContiguousFreeHeap() > 32 * 1024U ? 1690U : 1024U;
+ #endif
+   size_t n = ((used -1)/MAX_LIVE_LEDS_WS) +1; //only serve every n'th LED if count over MAX_LIVE_LEDS_WS
+   size_t pos = 2;  // start of data
+@@ -208,7 +211,7 @@ static bool sendLiveLedsWs(uint32_t wsClient)
+ #endif
+   size_t bufSize = pos + (used/n)*3;
+ 
+-  AsyncWebSocketBuffer wsBuf(bufSize);
++  AsyncWebSocketBuffer wsBuf(bufSize + (timed ? 2 : 0));
+   if (!wsBuf) return false; //out of memory
+   uint8_t* buffer = reinterpret_cast<uint8_t*>(wsBuf.data());
+   if (!buffer) return false; //out of memory
+@@ -238,6 +241,14 @@ static bool sendLiveLedsWs(uint32_t wsClient)
+     buffer[pos++] = bri ? qadd8(w, b) : 0; //B
+   }
+ 
++  if (timed) {
++    // Lights that stand still aren't shown again and again: then it's now.
++    const uint32_t now = millis(), shown = strip.getLastShow();
++    const uint16_t made = now - shown <= WS_LIVE_INTERVAL ? shown : now;
++    buffer[bufSize] = made;
++    buffer[bufSize + 1] = made >> 8;
++  }
++
+   wsc->binary(std::move(wsBuf));
+   return true;
+ }
